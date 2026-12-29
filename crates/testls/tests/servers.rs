@@ -37,7 +37,12 @@ const CA_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/servers/
 
 /// Blocks until `addr` accepts TCP connections; fails after 30 seconds.
 fn wait_for(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    wait_up_to(addr, Duration::from_secs(30));
+}
+
+/// Blocks until `addr` accepts TCP connections; fails after `limit`.
+fn wait_up_to(addr: &str, limit: Duration) {
+    let deadline = Instant::now() + limit;
     while !ready(addr) {
         assert!(Instant::now() < deadline, "server {addr} did not come up");
         sleep(Duration::from_millis(200));
@@ -413,6 +418,114 @@ fn untrusted_certificate() {
     assert_eq!(s.code, 1);
 }
 
+/// A trusted fixture requires no issuer request and preserves the presented evidence.
+#[test]
+#[ignore = "needs tests/servers running"]
+fn aia_preserves_presented_evidence() {
+    let args = [
+        "--profile",
+        "quick",
+        "--starttls",
+        "smtp",
+        "--format",
+        "json",
+        "--sni",
+        "localhost",
+        "--ca-file",
+        CA_FILE,
+    ];
+    let baseline = scan("127.0.0.1:14425", &args);
+    let with = scan("127.0.0.1:14425", &[&args[..], &["--aia"]].concat());
+    let raw: serde_json::Value = serde_json::from_str(&baseline.stdout).unwrap();
+    let mut evaluated: serde_json::Value = serde_json::from_str(&with.stdout).unwrap();
+    let aia = evaluated["certificate"]
+        .as_object_mut()
+        .unwrap()
+        .remove("aia")
+        .unwrap();
+    assert_eq!(aia["attempted"], 0);
+    assert_eq!(aia["added"], 0);
+    assert_eq!(aia["trusted"], true);
+    for field in ["certificate", "grade", "findings"] {
+        assert_eq!(evaluated[field], raw[field], "{field}");
+    }
+    assert_eq!(baseline.code, with.code);
+}
+
+/// Comparing a fixture CA and an unrelated CA neither grants primary trust
+/// nor adds findings for the rejected bundle.
+#[test]
+#[ignore = "needs tests/servers running"]
+fn compare_named_ca_paths() {
+    const OTHER: &str = concat!(
+        "other=",
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testls-checks/src/testdata/trust-root.pem"
+    );
+    let fixture = format!("fixture={CA_FILE}");
+    let args = [
+        "--profile",
+        "quick",
+        "--starttls",
+        "smtp",
+        "--format",
+        "json",
+        "--sni",
+        "localhost",
+    ];
+    let run = |extras: &[&str]| {
+        let scan = scan("127.0.0.1:14425", &[args.as_slice(), extras].concat());
+        let json: serde_json::Value = serde_json::from_str(&scan.stdout).unwrap();
+        (scan.code, json)
+    };
+    for primary in [false, true] {
+        let mut extra = Vec::new();
+        if primary {
+            extra.extend(["--ca-file", CA_FILE]);
+        }
+        let (code, baseline) = run(&extra);
+        assert!(baseline["certificate"].get("trust_comparison").is_none());
+        extra.extend(["--compare-ca", OTHER, "--compare-ca", &fixture]);
+        let (compared_code, compared) = run(&extra);
+        assert_eq!(
+            compared["certificate"]["trust_comparison"],
+            serde_json::json!({
+                "primary": primary, "bundles": {"fixture": true, "other": false}
+            })
+        );
+        assert_eq!(compared_code, code);
+        assert_eq!(compared["grade"], baseline["grade"]);
+        assert_eq!(compared["findings"], baseline["findings"]);
+    }
+}
+
+/// Bad labels, duplicate labels and unreadable files fail before any scan.
+#[test]
+fn invalid_compare_ca_is_scan_error() {
+    let valid = format!("test={CA_FILE}");
+    for (labels, expected) in [
+        (vec!["missingseparator"], "expected NAME=FILE"),
+        (vec!["=file"], "bundle name"),
+        (vec!["bad name=file"], "bundle name"),
+        (vec!["name="], "file path is empty"),
+        (vec!["test=/nonexistent/roots.pem"], "cannot load"),
+        (
+            vec![valid.as_str(), valid.as_str()],
+            "duplicate --compare-ca name",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_testls"))
+            .arg("127.0.0.1:1")
+            .args(labels.into_iter().flat_map(|arg| ["--compare-ca", arg]))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(out.stdout, [] as [u8; 0]);
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
 /// An unreadable `--ca-file` is a scan error (exit code 2), reported before
 /// any connection is made.
 #[test]
@@ -655,6 +768,71 @@ fn smtp_without_starttls() {
 /// Fixture DNS (`CoreDNS`) published on loopback by `tests/servers`.
 const FIXTURE_DNS: &str = "127.0.0.1:15353";
 
+/// CAA follows the SNI identity to its parent. An unrequested lookup is
+/// omitted, and the same chain receives the same trust findings and grade.
+#[test]
+#[ignore = "needs tests/servers running"]
+fn inherited_caa() {
+    let mut args = vec![
+        "--profile",
+        "quick",
+        "--starttls",
+        "smtp",
+        "--format",
+        "json",
+        "--sni",
+        "smtp.fixtures.test",
+        "--dns-server",
+        FIXTURE_DNS,
+    ];
+    let baseline = scan("127.0.0.1:14425", &args);
+    args.push("--caa");
+    let with = scan("127.0.0.1:14425", &args);
+    let raw: serde_json::Value = serde_json::from_str(&baseline.stdout).unwrap();
+    let got: serde_json::Value = serde_json::from_str(&with.stdout).unwrap();
+    assert!(raw.get("caa").is_none());
+    assert_eq!(
+        got["caa"],
+        serde_json::json!({"status":"found", "owner":"fixtures.test.", "records":["0 issue \"ca.fixtures.test\""]})
+    );
+    assert_eq!(got["findings"], raw["findings"]);
+    assert_eq!(got["grade"], raw["grade"]);
+    assert_eq!(with.code, baseline.code);
+}
+
+/// A DNS timeout reports an optional TLSA error and preserves the primary scan result.
+#[test]
+#[ignore = "needs tests/servers running"]
+fn tlsa_timeout_preserves_scan() {
+    // Hold the port without replying so the result is independent of the host resolver.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dns = silent.local_addr().unwrap().to_string();
+    let mut args = vec![
+        "--profile",
+        "quick",
+        "--starttls",
+        "smtp",
+        "--format",
+        "json",
+        "--sni",
+        "smtp.fixtures.test",
+        "--read-timeout",
+        "1",
+        "--dns-server",
+        &dns,
+    ];
+    let baseline = scan("127.0.0.1:14425", &args);
+    args.push("--tlsa");
+    let with = scan("127.0.0.1:14425", &args);
+    let raw: serde_json::Value = serde_json::from_str(&baseline.stdout).unwrap();
+    let got: serde_json::Value = serde_json::from_str(&with.stdout).unwrap();
+    assert!(raw.get("tlsa").is_none());
+    assert_eq!(got["tlsa"]["status"], "error");
+    assert_eq!(got["findings"], raw["findings"]);
+    assert_eq!(got["grade"], raw["grade"]);
+    assert_eq!(with.code, baseline.code);
+}
+
 /// Runs `testls` with `args`, waiting for the SMTP fixture first; returns
 /// exit code, stdout and stderr.
 fn mx_scan(args: &[&str]) -> (i32, String, String) {
@@ -744,6 +922,35 @@ fn other_starttls() {
         assert!(!s.has("cert.hostname_mismatch"), "{}", s.stdout);
         assert!(!s.has("cert.untrusted"), "{}", s.stdout);
     }
+}
+
+/// Cassandra CQL with client encryption: TLS from the first byte, so a plain
+/// direct scan (no `--starttls`) sees TLS 1.2+ and the trusted certificate.
+#[test]
+#[ignore = "needs tests/servers running"]
+fn cassandra_direct_tls() {
+    let addr = "127.0.0.1:19042";
+    // The JVM needs well over the default 30 s to open the CQL port.
+    wait_up_to(addr, Duration::from_secs(180));
+    let s = scan(
+        addr,
+        &[
+            "--sni",
+            "localhost",
+            "--ca-file",
+            CA_FILE,
+            "--profile",
+            "quick",
+        ],
+    );
+    assert_eq!(s.code, 0, "{}", s.stdout);
+    assert_eq!(s.line("TLSv1.1 "), "TLSv1.1  not offered");
+    assert_eq!(s.line("TLSv1.2 "), "TLSv1.2  offered");
+    assert_eq!(s.line("TLSv1.3 "), "TLSv1.3  offered");
+    assert_eq!(s.line("#0"), "#0 CN=localhost");
+    assert_eq!(s.line("names"), "names   localhost, 127.0.0.1");
+    assert!(!s.has("cert.hostname_mismatch"), "{}", s.stdout);
+    assert!(!s.has("cert.untrusted"), "{}", s.stdout);
 }
 
 /// Reads a bounded raw MySQL packet or TLS record for the test-only relay.

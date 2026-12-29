@@ -177,6 +177,26 @@ All behind the opt-in `--intrusive` flag (decision #97), one PR per check.
   advisory fix; parser fuzzing and fixture coverage (#188, #189, #191, #192).
 - [x] Released as [v0.6.2](https://github.com/kjpopov/testls/releases/tag/v0.6.2)
 
+### v0.6.3 — Connection controls, PKI and protocol coverage
+
+Acceptance criteria: decisions #112–#115. Ship each independently testable
+piece in its own PR; tick the release only after the tagged workflow passes.
+
+- [x] Politeness: `--delay` between connection starts within a target scan (#112).
+- [x] Bounded parallel protocol version probes per target (`--parallel`, #112).
+- [x] Library API for callers of `testls-scan` (compiling example in PR #202).
+- [x] Offline pcap import: `testls pcap FILE` reports visible TLS hello metadata (#113).
+- [x] Browser WASM build for offline pcap inspection, sharing the CLI decoder (#113).
+- [x] PKI: opt-in CAA lookup for the scan's DNS identity, including inherited records (#115).
+- [x] PKI: opt-in TLSA lookup with local DNSSEC validation and DANE-EE leaf comparison (#115).
+- [x] PKI: report a verifiable misplaced issuer in the certificate order sent by the server (#115).
+- [x] PKI: opt-in AIA intermediate fetching with a separate path result (#115).
+- [x] PKI: compare repeatable named PEM bundles alongside the primary store (#115).
+- [x] HTTP/3 (QUIC) detection: `--http3` and standalone `testls http3` confirm a final response (#114).
+- [x] Encrypted Client Hello detection: `--ech` distinguishes an HTTPS DNS advertisement from authenticated acceptance (#114).
+- [x] DTLS detection: `--dtls` and standalone `testls dtls` confirm a certificate-authenticated UDP handshake (#114).
+- [x] Released as [v0.6.3](https://github.com/kjpopov/testls/releases/tag/v0.6.3).
+
 ### v0.7 — Monitoring (sketch)
 - Target groups with owners, expiry dashboard, scheduled rescans with diff
   against the previous scan, persistent storage (format open)
@@ -206,16 +226,11 @@ All behind the opt-in `--intrusive` flag (decision #97), one PR per check.
 
 Not scheduled; pulled into a milestone when someone picks it up.
 
-- PKI: CAA and DANE/TLSA lookups, AIA intermediate fetching, chain order,
-  more trust stores
-- HTTP/3 (QUIC) and Encrypted Client Hello detection; DTLS
-- Library API, pcap import, WASM build
 - Release trust: Sigstore signatures, SLSA provenance, SBOM, macOS
   notarization
 - Docs: catalogue of checks, mapping from testssl.sh options, threat model
-- Politeness: `--delay` between connections to one target
-- Bounded parallel probes per target (`--parallel`, #8 as planned, see #89)
-- Intrusive checks are tracked in v0.6.1 (moved from v0.5, #90).
+- [x] Intrusive checks shipped in [v0.6.1](https://github.com/kjpopov/testls/releases/tag/v0.6.1)
+  (deferred from v0.5 by #90, scheduled by #98).
 - [x] ROBOT interoperability: validate optional TLS client certificate requests
   and send an empty client certificate when appropriate; preserve request
   consistency, strict evidence and traffic bounds (local MariaDB reproduction,
@@ -256,7 +271,7 @@ None at the moment (default profile and politeness settled in #88, #89).
 | 11 | Trust roots: webpki-roots default, `--system-roots` opt-in | Reproducible results across machines |
 | 12 | GitHub + GitHub Actions | Existing repo host |
 | 13 | Severity levels ok < info < low < medium < high < critical; `--fail-on` defaults to `high` | Weak-but-common configs (CBC, no PFS) should not fail CI by default |
-| 14 | rustls with the `ring` crypto provider (no `aws-lc-rs`) | Simple cross-builds for static musl and Windows: no cmake/nasm toolchain |
+| 14 | rustls with the `ring` crypto provider (no `aws-lc-rs`); superseded by #116 | Simple cross-builds for static musl and Windows: no cmake/nasm toolchain |
 | 15 | Trust is checked with `rustls-webpki` path building, at a time clamped into the leaf's validity period | Same verifier as rustls clients; expiry is reported once, by the certificate checks |
 | 16 | `--ca-file` replaces the bundled roots with a PEM bundle; the leaf is matched against the SNI name, else the target IP | Lets private PKIs and the integration tests get a clean trust result |
 | 17 | Colour defaults to `--color auto`: on for terminals, off when piped or `NO_COLOR` is set; hand-written ANSI codes, no colour crate; on Windows `auto` also requires enabling virtual terminal processing (via `anstyle-query`, already pulled in by clap) | Same convention as cargo/git/ripgrep; logs and files stay clean; legacy Windows consoles would print raw escape codes |
@@ -354,3 +369,9 @@ None at the moment (default profile and politeness settled in #88, #89).
 | 109 | `--mx` has an integration test: the `dns` fixture also listens on `127.0.0.1:15353/udp`, and a hidden `--mx-dns ADDR` option makes `MxResolver::with_server` (now public, returns `Result`) ask that server instead of the system resolver. The test resolves the MX of `fixtures.test` to `smtp.fixtures.test`, pins it to the published Postfix port with `--resolve`, and checks that NXDOMAIN is a scan error (#189). The option is hidden and undocumented for users | The host cannot reach the fixture network `10.253.53.0/24`, and changing the system resolver in tests would touch developer machines. A hidden flag keeps the production resolver path unchanged and needs no environment variable. Extends #76 and #77 |
 | 110 | The historical OpenSSL fixtures (ports 14435–14437) are ROBOT negative controls, pinned by `robot_openssl_negative_controls`; no OpenSSL-based positive fixture is added, and ROBOT is validated positively only on the wolfSSL pair (#103, #104). A positive OpenSSL oracle would need 0.9.7a (bad-version alert) plus a wrong-version vector in `robot.rs` (#191) | These fixtures give every vector the same alert and flow, so testls reports not tested; timing oracles (e.g. CVE-2022-4304, OpenSSL 1.0.2 before 1.0.2zg) are outside this evidence since testls does not measure time; the only known OpenSSL oracle needs a 2003 build and a fifth vector that changes scan traffic, which costs more than the evidence is worth. The negative control still catches a false positive on OpenSSL |
 | 111 | The SARIF `primaryLocationLineHash` hashes finding id, target and `Finding::identity()`: the message, or the optional `key` set with `Finding::with_key`. Rewording a finding pins its old message as the key; BREACH and ALPACA do so for their pre-#107 text (`legacy_key`), so no alert resets. Amends #49 (#194 review) | Hashing the plain message reopens alerts when wording changes; an occurrence index instead lets one cipher inherit another's alert when a sibling disappears. A per-finding key is independent of siblings and order, and leaves every unchanged finding's fingerprint as before |
+| 112 | Per target, `Transport::open` admits the first TCP start immediately, then spaces the scanner’s starts by `--delay` before the connect timeout (with a proxy, only the client-to-proxy leg). Defaults: zero delay and one offer at a time. CLI and library may select 1–8 independent protocol version offers: with `--parallel 2`, a second can start while the first is pending. The service stays at one; dependent measurements remain sequential. Amends #8 and #89. | `testls-probe` uses the existing workspace dependency `futures-util` to refill bounded slots as offers finish, then sorts results so report order stays stable. |
+| 113 | Document the existing native `testls-scan` API with a compiling example. CLI and browser WASM share offline classic pcap import and report only observable TLS handshake metadata | One parser can serve native and browser clients; the browser needs no raw sockets or backend |
+| 114 | Report H3/ECH advertisements separately from confirmed support. Confirmation requires an HTTP/3 exchange, negotiated ECH acceptance or a successful DTLS handshake, respectively. An HTTP/3, DTLS or ECH discovery timeout is inconclusive. An ECH handshake timeout after DNS publishes a configuration leaves the result `advertised`. `--http3` and the UDP-only `testls http3` command use Quinn and h3 to authenticate the target and receive a final response to `HEAD /` at its own UDP address and port. `--ech` uses rustls with AWS-LC HPKE for the advertised configuration and confirms only a trusted handshake at the pinned endpoint. `--dtls` and `testls dtls` use rtci-dtls with ring to negotiate DTLS 1.2 or 1.3, validate the name and chain, and verify Finished within one bounded exchange | DNS and HTTP advertisements can be stale; a certificate or UDP reply alone does not establish protocol support. The standalone UDP commands also work without a TCP listener |
+| 115 | CAA/TLSA lookups are opt-in (amends #33 for these two lookups); a DANE trust claim requires DNSSEC validation. Opt-in AIA fetching uses the outbound address restrictions and preserves the chain as sent for chain-order checks. Compare repeatable named PEM bundles alongside the selected primary store | Issuance policy, authenticated TLSA records, supplied intermediates and local trust are different evidence; named bundles make the comparison reproducible without redistributing vendor roots |
+| 116 | rustls, tokio-rustls and Quinn use the `aws-lc-rs` crypto provider through one helper, `testls_probe::crypto_provider()`, which returns rustls' default provider: X25519MLKEM768 offered first, then SECP384R1, X25519 and SECP256R1. The certificate fetch now verifies P-521 and ML-DSA handshake signatures, so only Ed448 and RSA keys under 2048 bits stay `cert.signature_unverified` (amends #79). ring stays for direct digests, webpki verification algorithms, DNSSEC and rtci-dtls. Supersedes #14 | rustls 0.23.48 deprecated its ring provider because it has no post-quantum key exchange. aws-lc-sys (C) was already built on every native target for ECH HPKE (#114), so the CI and release toolchains need no change |
+| 117 | No `--starttls` mode for Cassandra/ScyllaDB (CQL), Redis, MongoDB or Couchbase; scan their TLS ports directly. A Cassandra 5.0 fixture with client encryption (port 19042) proves direct scans work (#222) | None of these protocols has an in-band TLS upgrade: the CQL native protocol v5 spec defines no TLS opcode or flag, and with `client_encryption_options` the server either requires TLS from the first byte or (`optional: true`) autodetects TLS vs plaintext on the same port. Redis, MongoDB and Couchbase also accept TLS only from the first byte |

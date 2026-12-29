@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [record_stream, server_hello, certificate_list, server_key_exchange, ssl2_server_hello, http_header_parser, starttls_dialogue]
+        target: [record_stream, server_hello, certificate_list, server_key_exchange, ssl2_server_hello, http_header_parser, starttls_dialogue, pcap_records]
     runs-on: ubuntu-latest
     env:
       TARGET: ${{ matrix.target }}
@@ -53,11 +53,11 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.changes.outputs.run == 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly
       - if: steps.changes.outputs.run == 'true'
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-fuzz@0.13.2
       - if: steps.changes.outputs.run == 'true'

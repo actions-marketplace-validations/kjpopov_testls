@@ -13,8 +13,8 @@ use testls_checks::{
     protocol_severity, revocation_reason_name,
 };
 use testls_probe::{
-    CipherOrder, CipherResult, HandshakeDetails, HttpResponse, Intolerance, KeyExchangeResult,
-    ProtocolResult, ProtocolSupport,
+    CaaResult, CipherOrder, CipherResult, HandshakeDetails, HttpResponse, Intolerance,
+    KeyExchangeResult, ProtocolResult, ProtocolSupport, TlsaResult,
 };
 use testls_wire::ProtocolVersion;
 
@@ -41,6 +41,28 @@ pub struct KeyExchangeSection {
     pub outcome: Result<KeyExchangeResult, String>,
 }
 
+/// Path-building results using the same presented chain, time and verification policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustComparison {
+    /// Result for the selected primary store (`None` means not evaluated).
+    pub primary: Option<bool>,
+    /// Results for the named stores in lexical name order.
+    pub bundles: std::collections::BTreeMap<String, Option<bool>>,
+}
+
+/// Evidence from opt-in AIA issuer discovery, separate from the chain as sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiaReport {
+    /// Issuer URLs tried, including refusals by the outbound policy.
+    pub attempted: usize,
+    /// Fetched issuers added to the temporary path-building input.
+    pub added: usize,
+    /// Primary path result with the available issuers; `None` if not evaluable.
+    pub trusted: Option<bool>,
+    /// Why discovery stopped, or the last unsuccessful attempt.
+    pub detail: String,
+}
+
 /// The certificate chain presented in a full handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertificateSection {
@@ -51,6 +73,10 @@ pub struct CertificateSection {
     /// Stapled OCSP response: `None` when nothing was stapled, otherwise the
     /// verified status or why the response is invalid.
     pub ocsp: Option<Result<OcspStatus, String>>,
+    /// Optional comparison of certificate paths against named trust stores.
+    pub trust_comparison: Option<TrustComparison>,
+    /// Optional result of building a separate primary path with AIA intermediates.
+    pub aia: Option<AiaReport>,
 }
 
 /// Renders the target, resolved address, and SNI name.
@@ -188,6 +214,31 @@ pub fn certificate(section: &Result<CertificateSection, String>, paint: Painter)
         }
     }
     let _ = writeln!(out, "  OCSP     {}", ocsp_line(chain.ocsp.as_ref(), paint));
+    if let Some(a) = &chain.aia {
+        let path = match a.trusted {
+            Some(true) => "trusted",
+            Some(false) => "not trusted",
+            None => "not evaluated",
+        };
+        let _ = writeln!(
+            out,
+            "  AIA path: {path} ({} URLs tried, {} issuers added): {}",
+            a.attempted,
+            a.added,
+            printable(&a.detail)
+        );
+    }
+    if let Some(comparison) = &chain.trust_comparison {
+        let label = |trusted| match trusted {
+            Some(true) => "trusted",
+            Some(false) => "not trusted",
+            None => "not evaluated",
+        };
+        let _ = writeln!(out, "  Primary path: {}", label(comparison.primary));
+        for (name, trusted) in &comparison.bundles {
+            let _ = writeln!(out, "  Bundle {}: {}", printable(name), label(*trusted));
+        }
+    }
     out
 }
 
@@ -268,6 +319,89 @@ pub fn revocation(section: &Result<Vec<RevocationCheck>, String>, paint: Painter
         );
     }
     out
+}
+
+/// Render evidence from a direct DTLS handshake.
+#[must_use]
+pub fn dtls(result: testls_probe::DtlsResult) -> String {
+    use testls_probe::DtlsResult;
+    match result {
+        DtlsResult::Confirmed(version) => format!("DTLS: confirmed ({})\n", printable(version)),
+        DtlsResult::Inconclusive(reason) => format!("DTLS: inconclusive ({})\n", printable(reason)),
+    }
+}
+
+/// Show HTTP/3 application evidence separately from any Alt-Svc header.
+#[must_use]
+pub fn http3(result: testls_probe::Http3Result) -> String {
+    match result {
+        testls_probe::Http3Result::Confirmed(code) => {
+            format!("HTTP/3: confirmed (HEAD / returned {code})\n")
+        }
+        testls_probe::Http3Result::Inconclusive(reason) => {
+            format!("HTTP/3: inconclusive ({})\n", printable(reason))
+        }
+    }
+}
+
+/// Shows current CAA observations separately from certificate trust.
+#[must_use]
+pub fn caa(result: &CaaResult) -> String {
+    match result {
+        CaaResult::Found { owner, records } => {
+            let mut out = format!("CAA at {}\n", printable(owner));
+            for record in records {
+                let _ = writeln!(out, "  {}", printable(record));
+            }
+            out
+        }
+        CaaResult::Absent => "CAA: no records found\n".into(),
+        CaaResult::NoName => "CAA: not applicable (no DNS name)\n".into(),
+        CaaResult::Error(e) => format!("CAA: lookup failed: {}\n", printable(e)),
+    }
+}
+
+/// Report DNSSEC authentication separately from any DANE-EE leaf comparison.
+#[must_use]
+pub fn tlsa(result: &TlsaResult) -> String {
+    match result {
+        TlsaResult::Found {
+            owner,
+            authenticated,
+            records,
+        } => {
+            let proof = if *authenticated {
+                "DNSSEC authenticated"
+            } else {
+                "not authenticated"
+            };
+            let mut out = format!("TLSA at {} ({proof})\n", printable(owner));
+            for r in records {
+                let comparison = match r.leaf_match {
+                    Some(true) => "matches observed leaf",
+                    Some(false) => "does not match observed leaf",
+                    None => "leaf not compared",
+                };
+                let _ = writeln!(out, "  {} ({comparison})", printable(&r.record));
+            }
+            out
+        }
+        TlsaResult::NoRecords => "TLSA: no records returned\n".into(),
+        TlsaResult::NoName => "TLSA: not applicable (no DNS name)\n".into(),
+        TlsaResult::Error(e) => format!("TLSA: lookup failed: {}\n", printable(e)),
+    }
+}
+
+/// Shows DNS advertisements independently from authenticated ECH acceptance.
+#[must_use]
+pub fn ech(result: testls_probe::EchResult) -> String {
+    use testls_probe::EchResult as E;
+    match result {
+        E::Confirmed => "ECH: confirmed (authenticated handshake)\n".into(),
+        E::Advertised(reason) => format!("ECH: advertised, not confirmed ({reason})\n"),
+        E::NotAdvertised => "ECH: not advertised\n".into(),
+        E::Inconclusive(reason) => format!("ECH: inconclusive ({reason})\n"),
+    }
 }
 
 /// Escapes control characters (e.g. terminal escape sequences) in text
@@ -787,6 +921,8 @@ mod tests {
                 Err("bad".into()),
             ],
             ocsp: None,
+            trust_comparison: None,
+            aia: None,
         });
         assert_eq!(
             certificate(&section, PLAIN),
@@ -810,9 +946,15 @@ mod tests {
                 scts: None,
             })],
             ocsp: None,
+            trust_comparison: Some(TrustComparison {
+                primary: Some(false),
+                bundles: [("fleet".into(), Some(true)), ("other".into(), None)].into(),
+            }),
+            aia: None,
         });
         let out = certificate(&unreadable, PLAIN);
         assert!(out.contains("     SCTs    unreadable\n"), "{out}");
+        assert!(out.contains("  Primary path: not trusted\n  Bundle fleet: trusted\n  Bundle other: not evaluated\n"), "{out}");
         assert!(!out.contains("names"), "{out}");
     }
 

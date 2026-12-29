@@ -12,15 +12,24 @@ authors.workspace = true
 testls-data.workspace = true
 testls-wire.workspace = true
 getrandom.workspace = true
+bytes.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+quinn.workspace = true
+rtci-dtls.workspace = true
+rtci-shared.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
 num-bigint.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "time"] }
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
-hickory-resolver.workspace = true
+hickory-resolver = { workspace = true, features = ["dnssec-ring"] }
+ring.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true

@@ -4,7 +4,42 @@ State left by the last agent session for the next one. Read this right
 after [AGENTS.md](../AGENTS.md) (then [agent-workflow.md](agent-workflow.md)
 if `gh` is allowed); update it when a session ends.
 
-## State (2026-11-26)
+## State (2026-12-16)
+
+- Dependency round: #224 (dtolnay/rust-toolchain) merged; this fixed zizmor
+  `ref-version-mismatch` on all PRs (the `v1` tag moved). #225 (cargo-minor,
+  rustls 0.23.49) merged with `testls_probe::ring_provider()` wrapping the
+  deprecated ring provider (interim). #231 replaces it with the aws-lc-rs
+  provider (`crypto_provider()`, X25519MLKEM768 first, decision #116,
+  supersedes #14). #226 merged rtci-dtls and
+  rtci-shared 0.6.x together (root and fuzz lockfiles); #227-#229 closed as
+  superseded; dependabot now groups `rtci-*`. #223 (taiki-e/install-action)
+  was recreated on top of #224.
+- Hosted macOS runners sometimes cancel jobs (capacity); rerun with
+  `gh run rerun ID --failed`. Repo has no auto-merge.
+- CodeRabbit skips Dependabot PRs; the maintainer accepts a local CodeRabbit
+  run instead (rule in `agent-workflow.md`).
+- Local podman: integration tests need `DOCKER_HOST` set to the podman
+  machine API socket (`podman machine inspect`).
+
+## State (2026-11-29)
+
+- **[v0.6.3](https://github.com/kjpopov/testls/releases/tag/v0.6.3)** shipped
+  at `a7faa7c` (release PR #215, DTLS in #214). Annotated tag `v0.6.3`; the
+  [release workflow](https://github.com/kjpopov/testls/actions/runs/46307733820)
+  published five archives, the container image and the crates. The downloads
+  were verified against the published `SHA256SUMS`; package manifests were
+  regenerated on `chore/packages-0.6.3` and the PLAN release row is ticked
+  there.
+- Package PR #200 merged; the maintainer confirmed publication of v0.6.2.
+- v0.6.3 also merged the native `testls-scan` API example (#202) and
+  per-target connection policy (#203); proxy spacing caveat in `docs/usage.md`
+  and decision #112.
+- Offline pcap import (#113): framing merged in #204; #205 added
+  `testls_wire::pcap::inspect` and `testls pcap FILE`. CI, Coverage, Fuzz and
+  cargo-deny passed on the #205 merge (`8edefb2`). #206 merged the local-file
+  browser viewer with the same decoder (all five workflows green); see `docs/usage.md`
+  for build instructions and limits. The browser crate is not published to crates.io.
 
 - **[v0.6.2](https://github.com/kjpopov/testls/releases/tag/v0.6.2)** shipped
   at `8731a3f` (#199). The [release workflow](https://github.com/kjpopov/testls/actions/runs/45882948930)
@@ -146,6 +181,38 @@ if `gh` is allowed); update it when a session ends.
   merge it. Existing `handoff-local` stash is untouched.
 
 ## Next work
+
+- PKI (#115): `testls-checks/src/chain_order.rs` checks only the list as sent.
+  `cert.chain_order` is informational; it does not change trust or grading.
+  Merged in #207. Named PEM bundles (`--compare-ca NAME=FILE`) now report
+  path-building results alongside the primary store in text and JSON; see
+  `crates/testls/tests/servers.rs::compare_named_ca_paths` for the primary-store isolation test.
+  #208 merged; CI, Coverage and cargo-deny passed on `72de8e9`.
+  `--caa` reports the nearest relevant issuance-policy RRset in text/JSON (#115),
+  independent of certificate trust and grade (#209, merged at `0d51b00`).
+  `--tlsa` checks the service name and TCP port with local DNSSEC validation.
+  Only authenticated DANE-EE records are compared to the leaf; PKIX and grade stay independent.
+  #210 merged at `8ec8c70`; CI, Coverage, Fuzz and cargo-deny passed.
+  `--aia` reports a supplemental path with bounded public HTTP issuer fetches;
+  it preserves the presented chain and never installs fetched roots. Tests in
+  `testls-scan/src/aia.rs` exercise a missing intermediate and an unrelated root.
+  #211 merged at `a98147e`; CI, Coverage, Fuzz and cargo-deny passed.
+- HTTP/3 (#114): `--http3` adds an authenticated `HEAD /` exchange to the
+  normal scan; `testls http3` runs it on a UDP-only origin. `http.alt_svc`
+  remains advertisement-only. Loopback QUIC integration: `crates/testls/tests/http3.rs`.
+  #212 merged at `f0746b8`; CI, Coverage, Fuzz and cargo-deny passed.
+- ECH (#114): `--ech` reports HTTPS DNS advertisements separately from trusted
+  TLS 1.3 acceptance for the original name and address. The loopback Go fixture
+  (`tests/servers/ech_test.go`) exercises accepted, stale, untrusted and absent
+  configurations. PR #213 review: the HTTPS record determines TCP eligibility;
+  eligible bindings offer both `h2` and `http/1.1` (RFC 9460 §7.1.2).
+  #213 merged at `cfd2fad`; all five main workflows passed.
+- DTLS (#114): `testls dtls` and `--dtls` report the authenticated negotiated
+  version on the target's UDP endpoint. `crates/testls/tests/dtls.rs` covers
+  both versions, wrong name and wrong root. The fixture collects the CLI result
+  even when Winsock reports a peer reset during shutdown (#214). DTLS 1.2 also interoperated with
+  OpenSSL on loopback. Release preparation is next after DTLS merges; keep
+  the v0.6.3 release checkbox open until the tagged workflow passes.
 
 - Local fixture cross-check (2026-11-10, branch `docs/local-fixture-audit`
   from merged PR #159 at `2f61b5c`): maintainer authorized local scans with
@@ -319,7 +386,7 @@ if `gh` is allowed); update it when a session ends.
   by PR #198 (`url` 2.5.9, lockfile only), merged. #194 merged; #195 and #197
   rebased on it (2026-11-24).
 
-All four issue PRs (#194–#197) merged. Next free decision: #112; recheck
+All four issue PRs (#194–#197) merged. Next free decision: #116; recheck
 `main` before assigning a number.
 
 1. v0.6.0 released: GitHub release, container, all 8 crates on crates.io,
@@ -329,10 +396,9 @@ All four issue PRs (#194–#197) merged. Next free decision: #112; recheck
    Marketplace tick.
 2. v0.6 web service done: `testls-scan` (#93), `testls-server` + `testls
    serve` (#94, #95), embedded UI (`crates/testls-server/ui/`, #96).
-   Maintainer supplied the dashboard CSS (own project, reuse OK). Next:
-   v0.7 monitoring sketch in PLAN (ask maintainer to settle scope).
-3. v0.6.2: maintainer Marketplace publication. Later backlog: `--delay`,
-   `--parallel`.
+   Maintainer supplied the dashboard CSS (own project, reuse OK).
+3. v0.6.3 precedes the v0.7 monitoring sketch. Decisions #112–#115 cover
+   pacing and concurrency, native/offline APIs, protocol evidence and PKI.
 
 ## Local Rust toolchain
 

@@ -1,9 +1,13 @@
 //! Async TLS probes over TCP built on testls-wire.
 
+mod caa;
 mod ccs;
 mod certificates;
 mod ciphers;
 mod details;
+mod dns;
+mod dtls;
+mod ech;
 mod features;
 mod fetch;
 #[doc(hidden)]
@@ -12,13 +16,17 @@ mod groups;
 mod heartbleed;
 pub mod hello;
 mod http;
+mod http3;
 mod intolerance;
 mod mx;
+mod pacing;
 mod protocols;
+mod provider;
 mod response;
 mod robot;
 mod starttls;
 mod ticketbleed;
+mod tlsa;
 mod upgrade;
 
 use std::fmt;
@@ -30,24 +38,35 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 
+pub use caa::{CaaResult, lookup_caa};
 pub use ccs::probe_ccs;
 pub use certificates::{CertificateChain, fetch_certificates};
 pub use ciphers::{CipherOrder, CipherResult, enumerate_ciphers};
 pub use details::{HandshakeDetails, probe_details};
+pub use dns::LookupDns;
+pub use dtls::{DtlsResult, probe_dtls};
+pub use ech::{EchResult, probe_ech};
 pub use features::{HandshakeFeatures, probe_features};
 pub use fetch::{Fetcher, HttpBody, public_address};
 pub use groups::{DhSuiteResult, KeyExchangeResult, probe_key_exchange};
 pub use heartbleed::probe_heartbleed;
 pub use http::{HttpResponse, fetch_http_headers};
+pub use http3::{Http3Result, probe_http3};
 pub use intolerance::{Intolerance, probe_intolerance};
 pub use mx::{MxError, MxResolver};
-pub use protocols::{ProtocolResult, ProtocolSupport, classify, detect_protocols, probe_protocol};
+pub use pacing::with_connection_delay;
+pub use protocols::{
+    Parallelism, ProtocolResult, ProtocolSupport, classify, detect_protocols,
+    detect_protocols_with_limit, probe_protocol,
+};
+pub use provider::crypto_provider;
 pub use response::HelloResponse;
 use response::ResponseParser;
 pub use robot::{probe_robot, probe_robot_flow};
 pub use starttls::Starttls;
 use testls_wire::{DecodeError, EncodeError};
 pub use ticketbleed::{TicketbleedVerdict, probe_ticketbleed};
+pub use tlsa::{TlsaAssociation, TlsaResult, lookup_tlsa};
 pub use upgrade::{TlsUpgrade, probe_tls_upgrade};
 
 /// Error from a single probe.
@@ -158,6 +177,7 @@ impl Transport {
     /// Opens the TCP connection, directly or through the proxy. Also
     /// returns any tunnel data the proxy relayed after its `CONNECT` reply.
     async fn open(&self) -> Result<(TcpStream, Vec<u8>), ProbeError> {
+        pacing::wait().await;
         match self.proxy {
             Some(proxy) => {
                 tunnel_open(

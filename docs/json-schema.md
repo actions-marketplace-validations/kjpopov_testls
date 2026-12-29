@@ -38,7 +38,12 @@ per target, in scan order. This page describes schema version **2**.
 | `post_quantum` | object | [Post-quantum readiness](#post-quantum-readiness) of TLSv1.3 |
 | `certificate` | object | The [certificate chain](#certificate-chain) |
 | `http` | object | [HTTP headers](#http-headers) of the reply to `GET /` |
+| `http3` | object, optional | Only with `--http3`: `{"status":"confirmed","response_status":404}` for a final HTTP/3 response to `HEAD /`, or `{"status":"inconclusive","reason":"…"}`. Independent of `http.alt_svc` advertisements and the scan grade. |
+| `ech` | object, optional | Only with `--ech`: `status` is `confirmed` (authenticated ECH acceptance), `advertised` (DNS config observed), `not_advertised`, or `inconclusive` (discovery incomplete). `advertised` and `inconclusive` include a `reason`. |
+| `dtls` | object, optional | Only with `--dtls`: `{"status":"confirmed","version":"DTLS 1.2"}` (or `DTLS 1.3`) after an authenticated UDP handshake. Otherwise `status` is `inconclusive` with a `reason`. Independent of TCP protocol results and grade. |
 | `revocation` | object or null | [Revocation](#revocation) check with `--revocation`; `null` without it |
+| `caa` | object, optional | Only with `--caa`: current DNS issuance policy, separate from certificate validation |
+| `tlsa` | object, optional | Only with `--tlsa`: DNSSEC status and TLSA associations for the TCP service |
 | `vulnerabilities` | array | [Vulnerabilities](#vulnerability) derived from the scan data |
 | `intolerance` | object | [ClientHello tolerance](#clienthello-tolerance) tests |
 | `details` | object | [Handshake details](#handshake-details) |
@@ -108,6 +113,8 @@ per target, in scan order. This page describes schema version **2**.
 | `chain[].scts` | integer | Number of embedded Certificate Transparency timestamps; absent when the SCT list cannot be read |
 | `chain[].error` | string | Only for a certificate that cannot be parsed; the other fields are then absent |
 | `ocsp` | object or null | Stapled OCSP response for the leaf; `null` on error |
+| `trust_comparison.primary` | boolean or null | Path to the selected primary roots; `null` when the leaf cannot be evaluated |
+| `trust_comparison.bundles` | object | Named PEM bundle to path result (`true`, `false` or `null`), evaluated independently |
 | `ocsp.stapled` | boolean | The server stapled a response |
 | `ocsp.status` | string or null | `good`, `revoked`, `unknown`, or `invalid`; `null` when not stapled |
 | `ocsp.produced_at` | integer | When the response was signed, Unix time; only for a verified response |
@@ -117,6 +124,22 @@ per target, in scan order. This page describes schema version **2**.
 | `ocsp.revocation_reason` | string | Only when `revoked` with a reason: RFC 5280 `CRLReason` name, e.g. `"keyCompromise"` |
 | `ocsp.error` | string | Only when `invalid`: why the response failed to parse or verify |
 | `error` | string | Only when the chain could not be retrieved; `chain` is then empty |
+
+`trust_comparison` is present only when comparison stores were supplied and a
+chain was retrieved. Path results use the same leaf-validity clamping as the
+primary trust check; they exclude hostname matching and revocation.
+
+`aia` is present only with `--aia` and a retrieved chain. `attempted` counts
+distinct issuer URLs tried (including blocked requests), `added` counts verified
+issuer certificates added as untrusted intermediates to a temporary copy, and
+`trusted` is the resulting primary path verdict (`null` for an unevaluable leaf).
+`detail` describes the result. The `chain` array and `trust_comparison` always
+use the certificates as presented, in their original order.
+
+An informational `cert.chain_order` finding identifies a certificate whose
+signature verifies with a nonadjacent issuer in `chain`, but not with the next
+certificate. Indices are zero-based. An omitted root alone does not trigger
+the finding; trust is evaluated independently of the order sent.
 
 ### HTTP headers
 
@@ -144,6 +167,24 @@ It offers `Accept-Encoding: gzip, deflate, br, zstd` like a browser, so the
 | `cookies[].http_only` | boolean | `HttpOnly` is present |
 | `cookies[].same_site` | string or null | `SameSite` value, `null` when absent |
 | `error` | string | Only when the headers could not be fetched, e.g. the server does not speak HTTP |
+
+### CAA
+
+`status` is `found`, `absent` (searched through the top-level domain), `no_name`
+(no DNS identity), or `error` (incomplete lookup, with an `error` string).
+`found` includes the fully qualified `owner` and sorted `records` in DNS text
+format, e.g. `0 issue "ca.example"`. Binary value octets use decimal DNS escapes.
+No DNSSEC or certificate-authorization verdict is implied.
+
+### TLSA
+
+`status` is `found`, `no_records` (no association returned, not a claim of
+authenticated denial), `no_name`, or `error` (includes an `error` string).
+`found` adds the fully qualified terminal `owner`, `authenticated` (local DNSSEC
+validation of the record set and alias chain) and `records`. Each entry has a
+DNS presentation `record` and `leaf_match`: `true` or `false` for a supported,
+authenticated DANE-EE association compared to the observed leaf, otherwise
+`null`. Neither a match nor a mismatch changes the PKIX findings or grade.
 
 ### Revocation
 

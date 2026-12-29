@@ -2,6 +2,9 @@
 
 mod baseline;
 mod config;
+mod pcap;
+mod roots;
+mod udp;
 
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
@@ -20,9 +23,10 @@ use testls_wire::ProtocolVersion;
 
 use baseline::Baseline;
 use config::Config;
+use roots::{Bundle, ScanRoots};
 use testls_report::json::Suppressed;
 use testls_scan::target::{self, Host, ProxySpec, ResolveOverride, Target, TargetSpec};
-use testls_scan::{Event, Options, ScanProfile, unix_now};
+use testls_scan::{Event, Options, Parallelism, ScanProfile, unix_now};
 
 /// TLS/SSL scanner inspired by testssl.sh.
 #[derive(Debug, Parser)]
@@ -55,13 +59,22 @@ struct Cli {
     #[arg(long)]
     sni: Option<String>,
 
-    /// TCP connect timeout in seconds.
+    /// TCP connect or QUIC handshake timeout in seconds.
     #[arg(long, default_value_t = 5, value_name = "SECS")]
     connect_timeout: u64,
 
     /// Per-probe read timeout in seconds.
     #[arg(long, default_value_t = 10, value_name = "SECS")]
     read_timeout: u64,
+
+    /// Minimum time between connection starts to one target (e.g. 250ms or 2s).
+    /// The first connection starts immediately.
+    #[arg(long, default_value = "0ms", value_name = "DURATION", value_parser = parse_delay)]
+    delay: Duration,
+
+    /// Maximum concurrent independent protocol version probes per target (1–8).
+    #[arg(long, default_value = "1", value_name = "N")]
+    parallel: Parallelism,
 
     /// Exit with status 1 if any finding is at least this severe.
     #[arg(long, default_value_t = Severity::High, value_name = "SEVERITY",
@@ -73,6 +86,35 @@ struct Cli {
     /// bundled Mozilla roots.
     #[arg(long, value_name = "FILE")]
     ca_file: Option<PathBuf>,
+
+    /// Also compare the presented chain against this named PEM bundle. Repeat
+    /// for several bundles. Only the primary store affects findings and grade.
+    #[arg(long, value_name = "NAME=FILE")]
+    compare_ca: Vec<Bundle>,
+
+    /// Look up current CAA issuance policy for the DNS name (informational).
+    #[arg(long)]
+    caa: bool,
+
+    /// Look up TLSA for this TCP service and compare authenticated DANE-EE records to the leaf.
+    #[arg(long)]
+    tlsa: bool,
+
+    /// Fetch missing AIA issuers and report a separate certificate path result.
+    #[arg(long)]
+    aia: bool,
+
+    /// Confirm HTTP/3 with one authenticated HEAD request to the target's UDP port.
+    #[arg(long, conflicts_with_all = ["proxy", "starttls", "mx"])]
+    http3: bool,
+
+    /// Confirm DTLS with an authenticated handshake on the target's UDP port.
+    #[arg(long, conflicts_with_all = ["proxy", "starttls", "mx"])]
+    dtls: bool,
+
+    /// Look up HTTPS records and test Encrypted Client Hello acceptance on the target.
+    #[arg(long, conflicts_with_all = ["proxy", "starttls", "mx"])]
+    ech: bool,
 
     /// Trust the operating system's root certificates instead of the
     /// bundled Mozilla roots (`SSL_CERT_FILE` / `SSL_CERT_DIR` override the
@@ -154,10 +196,10 @@ struct Cli {
     #[arg(long)]
     mx: bool,
 
-    /// Ask this DNS server (UDP) for MX records instead of the system
+    /// Ask this DNS server (UDP) for MX, CAA or TLSA records instead of the system
     /// resolver; for the integration tests' fixture DNS.
-    #[arg(long, hide = true, value_name = "ADDR")]
-    mx_dns: Option<std::net::SocketAddr>,
+    #[arg(long, alias = "mx-dns", hide = true, value_name = "ADDR")]
+    dns_server: Option<std::net::SocketAddr>,
 
     /// Read suppressions from this TOML file instead of `.testls.toml` in
     /// the working directory (which is optional).
@@ -190,9 +232,33 @@ struct Cli {
     format: Format,
 }
 
+/// Parses a whole number of milliseconds or seconds, also accepting `0` to disable pacing.
+fn parse_delay(value: &str) -> Result<Duration, &'static str> {
+    const USAGE: &str = "expected a duration such as 250ms or 2s";
+    if value == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let (n, millis) = value
+        .strip_suffix("ms")
+        .map(|n| (n, 1))
+        .or_else(|| value.strip_suffix('s').map(|n| (n, 1000)))
+        .ok_or(USAGE)?;
+    let n: u32 = n.parse().map_err(|_| USAGE)?;
+    Ok(Duration::from_millis(u64::from(n) * millis))
+}
+
 /// Subcommands besides the default scan.
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check a single HTTP/3 endpoint independently of TCP or advertised support.
+    Http3(udp::Http3Args),
+    /// Check a single DTLS endpoint independently of TCP.
+    Dtls(udp::TargetArgs),
+    /// Read observable TLS hello metadata from a classic pcap file offline.
+    Pcap {
+        /// Capture file (Ethernet II or raw IP, up to 64 MiB).
+        file: PathBuf,
+    },
     /// Describe a finding id, or list all ids when none is given.
     Explain {
         /// Finding id as shown in brackets in the findings list.
@@ -422,6 +488,9 @@ fn print_bytes(bytes: &[u8]) -> ExitCode {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match &cli.command {
+        Some(Command::Pcap { file }) => pcap::command(file),
+        Some(Command::Http3(args)) => udp::command(&args.target, Some(args.read_timeout)).await,
+        Some(Command::Dtls(args)) => udp::command(args, None).await,
         Some(Command::Explain { id }) => explain_command(id.as_deref()),
         Some(Command::Completions { shell }) => print_bytes(&completion_script(*shell)),
         Some(Command::Man { dir: None }) => print_bytes(&man_page()),
@@ -628,7 +697,7 @@ async fn mail_hosts(
         return Ok((targets, Vec::new()));
     }
     let timeout = Duration::from_secs(cli.connect_timeout);
-    let resolver = match cli.mx_dns {
+    let resolver = match cli.dns_server {
         Some(server) => MxResolver::with_server(server, timeout),
         None => MxResolver::system(timeout),
     }
@@ -677,7 +746,7 @@ async fn scan_all(cli: &Cli) -> ExitCode {
     let ready = targets(cli).and_then(|t| {
         let config = Config::load(cli.config.as_deref())?;
         let baseline = cli.baseline.as_deref().map(Baseline::load).transpose()?;
-        let store = trust_store(cli.ca_file.as_deref(), cli.system_roots)?;
+        let store = ScanRoots::load(cli)?;
         Ok((t, store, (config, baseline.unwrap_or_default())))
     });
     let (targets, store, (config, baseline)) = match ready {
@@ -907,13 +976,14 @@ fn transport(cli: &Cli, addr: SocketAddr, proxy: Option<SocketAddr>) -> Transpor
 /// accept.
 async fn scan(
     cli: &Cli,
-    store: &TrustStore,
+    store: &ScanRoots,
     rules: (&Config, &Baseline),
     scan_target: &Target,
     transport: Transport,
 ) -> Outcome {
     let paint = painter(cli);
-    let options = scan_options(cli, scan_target);
+    let mut options = scan_options(cli, scan_target);
+    options.compare_roots = std::sync::Arc::clone(&store.bundles);
     let target = scan_target.to_string();
     let is_text = cli.format == Format::Text;
     if is_text {
@@ -927,7 +997,7 @@ async fn scan(
             print!("\n{}", event.text(paint));
         }
     };
-    let scan = match testls_scan::scan(transport, &options, store, &mut on_event).await {
+    let scan = match testls_scan::scan(transport, &options, &store.primary, &mut on_event).await {
         Ok(scan) => scan,
         Err(e) => return Outcome::failed(scan_target, &e.to_string()),
     };
@@ -951,6 +1021,11 @@ async fn scan(
         certificate: &scan.certificate,
         http: &scan.http,
         revocation: scan.revocation.as_ref(),
+        caa: scan.caa.as_ref(),
+        tlsa: scan.tlsa.as_ref(),
+        http3: scan.http3,
+        dtls: scan.dtls,
+        ech: scan.ech,
         vulnerabilities: &scan.vulnerabilities,
         intolerance: &scan.intolerance,
         details: &scan.details,
@@ -971,7 +1046,25 @@ fn scan_options(cli: &Cli, scan_target: &Target) -> Options {
         .or(scan_target.default_sni())
         .map(str::to_owned);
     options.profile = cli.profile;
+    options.delay = cli.delay;
+    options.parallel = cli.parallel;
     options.revocation = cli.revocation;
+    let dns = cli.dns_server.map_or(
+        testls_probe::LookupDns::System,
+        testls_probe::LookupDns::Udp,
+    );
+    options.caa = cli.caa.then_some(dns);
+    options.tlsa = cli.tlsa.then_some(dns);
+    options.ech = cli.ech.then_some(dns);
+    if cli.http3 {
+        options.http3 = testls_scan::Http3Policy::DirectHead;
+    }
+    if cli.dtls {
+        options.dtls = testls_scan::DtlsPolicy::DirectHandshake;
+    }
+    if cli.aia {
+        options.aia = testls_scan::AiaPolicy::PublicHttp;
+    }
     options.intrusive = cli.intrusive;
     options.revocation_allow_private = cli.revocation_allow_private;
     options.policies.clone_from(&cli.policies);
@@ -1066,6 +1159,39 @@ mod tests {
     //! Unit tests for the scan helpers.
 
     use super::*;
+
+    /// CLI defaults, explicit bounds, and duration units reach the scan options.
+    #[test]
+    fn connection_controls() {
+        let target = "example.com".parse().unwrap();
+        let options = |args: &[&str]| scan_options(&Cli::try_parse_from(args).unwrap(), &target);
+        let defaults = options(&["testls", "example.com"]);
+        assert_eq!(
+            (defaults.delay, defaults.parallel),
+            (Duration::ZERO, Parallelism::default())
+        );
+        let set = options(&[
+            "testls",
+            "--delay",
+            "250ms",
+            "--parallel",
+            "8",
+            "example.com",
+        ]);
+        assert_eq!(
+            (set.delay, Some(set.parallel)),
+            (Duration::from_millis(250), Parallelism::new(8))
+        );
+        assert_eq!(parse_delay("2s"), Ok(Duration::from_secs(2)));
+        for (flag, bad) in [
+            ("--delay", "1"),
+            ("--delay", "1.5s"),
+            ("--parallel", "0"),
+            ("--parallel", "9"),
+        ] {
+            assert!(Cli::try_parse_from(["testls", flag, bad, "example.com"]).is_err());
+        }
+    }
 
     /// `explain` describes one id, lists all ids, and rejects unknown ones.
     #[test]
@@ -1355,7 +1481,7 @@ mod tests {
         );
         let local: Target = "localhost:443".parse().unwrap();
         let addrs = addresses(&local, &pinned, None).await.unwrap();
-        assert_ne!(addrs, Vec::new());
+        assert_ne!(addrs, Vec::<SocketAddr>::new());
         assert!(addrs.iter().all(|a| a.ip().is_loopback()));
         let mut unique = addrs.clone();
         unique.dedup();

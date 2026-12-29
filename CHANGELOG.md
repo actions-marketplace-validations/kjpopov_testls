@@ -6,6 +6,58 @@ All notable changes to `testls` are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- rustls-based probes, `--http3` and `testls serve` use the AWS-LC crypto
+  provider instead of ring and offer the X25519MLKEM768 hybrid post-quantum
+  key exchange first. Building from source needs a C toolchain for aws-lc-sys on
+  every target (already true since ECH support).
+- The certificate fetch verifies P-521 and ML-DSA handshake signatures; a
+  bad one now fails the fetch (`cert.error`) instead of being reported as
+  `cert.signature_unverified`.
+
+## [0.6.3] - 2026-11-29
+
+### Added
+
+- `testls dtls HOST[:PORT]` checks a UDP-only endpoint; `--dtls` adds the
+  same handshake to a normal scan. A trusted handshake confirms the negotiated
+  DTLS version (1.2 or 1.3). For Rust `json::Report` literals add `dtls: None`;
+  exhaustive scan event matches must handle `Event::Dtls`.
+- `--ech` reports whether HTTPS DNS records advertise Encrypted Client Hello
+  and whether the target accepts it in an authenticated TLS 1.3 handshake.
+  Rust `Scan` and `json::Report` literals can add `ech: None`; exhaustive
+  scan event matches must handle `Event::Ech`.
+- `testls http3 HOST[:PORT]` checks a UDP-only HTTPS origin; `--http3` adds
+  the same check to a normal scan. Only a final response over authenticated
+  HTTP/3 confirms support. Rust `Scan` and `json::Report` literals can add
+  `http3: None`; exhaustive scan event matches must handle `Event::Http3`.
+- `--aia` reports whether fetching missing DER intermediates completes a path
+  to the primary trust store. The presented chain and grade are unchanged.
+  Rust `CertificateSection` literals can add `aia: None`.
+- `--tlsa` reports TLSA records for the target TCP service and compares
+  locally DNSSEC-authenticated DANE-EE records to the observed leaf. PKIX
+  trust and grade are unchanged. Rust `Scan` and `json::Report` literals
+  can add `tlsa: None`; exhaustive event matches must handle `Event::Tlsa`.
+- `--caa` reports the current CAA issuance policy for a DNS name in text and
+  JSON, including inherited records. It does not affect certificate trust or grade.
+  Rust callers constructing `json::Report` can add `caa: None`; exhaustive
+  matches on scan events must handle `Event::Caa`.
+- `--compare-ca NAME=FILE` compares a chain against additional named PEM
+  bundles in text and JSON. Only the primary store affects findings and grading.
+  Rust callers constructing `CertificateSection` literals can set `trust_comparison: None`.
+- `cert.chain_order` identifies a misplaced issuer in the certificate list as
+  sent. The informational finding is independent of trust and the scan grade.
+- [Browser capture viewer](docs/usage.md#browser-build): inspect visible TLS hellos
+  in a local pcap with WebAssembly, using the same decoder as the CLI.
+- `testls pcap FILE` reads visible TLS client offers and server selections
+  from a classic capture offline; see [usage](docs/usage.md#inspect-a-capture-offline).
+- `testls-wire` can iterate classic pcap packet records in memory, including
+  captures with nanosecond timestamps. Malformed or incomplete records return an error.
+- `--delay 250ms` spaces target TCP connection starts. `--parallel 1..8`
+  sets how many independent protocol versions a scan may test at once.
+  Defaults: no added delay, one at a time. Both are available in the scan API.
+
 ## [0.6.2] - 2026-11-26
 
 ### Added
@@ -372,7 +424,8 @@ First pre-release.
 - Target parsing for host, host:port, IPv4/IPv6 and URLs, plus `--sni`.
 - Release binaries for Linux (static musl), macOS and Windows.
 
-[Unreleased]: https://github.com/kjpopov/testls/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/kjpopov/testls/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/kjpopov/testls/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/kjpopov/testls/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/kjpopov/testls/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/kjpopov/testls/compare/v0.5.0...v0.6.0

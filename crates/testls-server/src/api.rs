@@ -397,6 +397,11 @@ fn finished(target: &str, scan: &testls_scan::Scan) -> Finished {
         certificate: &scan.certificate,
         http: &scan.http,
         revocation: scan.revocation.as_ref(),
+        caa: scan.caa.as_ref(),
+        tlsa: scan.tlsa.as_ref(),
+        http3: scan.http3,
+        dtls: scan.dtls,
+        ech: scan.ech,
         vulnerabilities: &scan.vulnerabilities,
         intolerance: &scan.intolerance,
         details: &scan.details,
@@ -1029,7 +1034,7 @@ mod tests {
         use rustls::{ServerConfig, ServerConnection, StreamOwned};
         use std::io::Write;
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(testls_probe::crypto_provider());
         let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

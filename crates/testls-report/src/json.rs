@@ -14,7 +14,8 @@ use testls_checks::{
     group_severity, parse_hsts, revocation_reason_name,
 };
 use testls_probe::{
-    CipherOrder, HandshakeDetails, HttpResponse, Intolerance, ProtocolResult, ProtocolSupport,
+    CaaResult, CipherOrder, HandshakeDetails, HttpResponse, Intolerance, ProtocolResult,
+    ProtocolSupport, TlsaResult,
 };
 
 use crate::text::{
@@ -47,6 +48,16 @@ pub struct Report<'a> {
     pub post_quantum: &'a PostQuantum,
     /// Certificate chain, or why it could not be retrieved.
     pub certificate: &'a Result<CertificateSection, String>,
+    /// CAA observation, omitted unless requested.
+    pub caa: Option<&'a CaaResult>,
+    /// TLSA service records and any leaf comparisons, omitted unless requested.
+    pub tlsa: Option<&'a TlsaResult>,
+    /// Result of the optional authenticated HTTP/3 exchange.
+    pub http3: Option<testls_probe::Http3Result>,
+    /// Result of the optional authenticated DTLS handshake.
+    pub dtls: Option<testls_probe::DtlsResult>,
+    /// ECH discovery and acceptance, omitted unless requested.
+    pub ech: Option<testls_probe::EchResult>,
     /// Reply to `GET /`, or why it could not be fetched.
     pub http: &'a Result<HttpResponse, String>,
     /// Revocation checks against the issuer's services, or why they could
@@ -97,6 +108,21 @@ struct Document<'a> {
     post_quantum: PostQuantumJson,
     /// Certificate chain result.
     certificate: CertificateJson<'a>,
+    /// Current CAA issuance policy, not a certificate trust verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caa: Option<CaaJson<'a>>,
+    /// TLSA evidence for the TCP service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tlsa: Option<TlsaJson<'a>>,
+    /// HTTP/3 exchange; separate from `http.alt_svc` advertisements.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http3: Option<Http3Json>,
+    /// Negotiated datagram protocol, not a TCP TLS version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dtls: Option<DtlsJson>,
+    /// DNS and handshake evidence about ECH at the original TCP endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ech: Option<EchJson>,
     /// HTTP security headers result.
     http: HttpJson<'a>,
     /// Revocation check result, or `null` when not requested.
@@ -113,6 +139,143 @@ struct Document<'a> {
     findings: Vec<FindingJson<'a>>,
     /// Suppressed findings, most severe first.
     suppressed: Vec<SuppressedJson<'a>>,
+}
+
+/// Evidence from DNS discovery and an authenticated ECH offer.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum EchJson {
+    Confirmed,
+    Advertised { reason: &'static str },
+    NotAdvertised,
+    Inconclusive { reason: &'static str },
+}
+
+impl From<testls_probe::EchResult> for EchJson {
+    /// A DNS record alone never confirms ECH.
+    fn from(value: testls_probe::EchResult) -> Self {
+        use testls_probe::EchResult as E;
+        match value {
+            E::Confirmed => Self::Confirmed,
+            E::Advertised(reason) => Self::Advertised { reason },
+            E::NotAdvertised => Self::NotAdvertised,
+            E::Inconclusive(reason) => Self::Inconclusive { reason },
+        }
+    }
+}
+
+/// Report a DTLS version only after an authenticated handshake.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum DtlsJson {
+    Confirmed { version: &'static str },
+    Inconclusive { reason: &'static str },
+}
+
+impl From<testls_probe::DtlsResult> for DtlsJson {
+    /// Keep a lack of evidence distinct from a negative protocol verdict.
+    fn from(result: testls_probe::DtlsResult) -> Self {
+        match result {
+            testls_probe::DtlsResult::Confirmed(version) => Self::Confirmed { version },
+            testls_probe::DtlsResult::Inconclusive(reason) => Self::Inconclusive { reason },
+        }
+    }
+}
+
+/// Evidence from an HTTP/3 exchange at the requested UDP endpoint.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Http3Json {
+    Confirmed { response_status: u16 },
+    Inconclusive { reason: &'static str },
+}
+
+impl From<testls_probe::Http3Result> for Http3Json {
+    /// Keep the status code only when final headers were received.
+    fn from(result: testls_probe::Http3Result) -> Self {
+        match result {
+            testls_probe::Http3Result::Confirmed(response_status) => {
+                Self::Confirmed { response_status }
+            }
+            testls_probe::Http3Result::Inconclusive(reason) => Self::Inconclusive { reason },
+        }
+    }
+}
+
+/// Distinguishes a negative CAA result from missing evidence.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum CaaJson<'a> {
+    Found {
+        owner: &'a str,
+        records: &'a [String],
+    },
+    Absent,
+    NoName,
+    Error {
+        error: &'a str,
+    },
+}
+
+impl<'a> From<&'a CaaResult> for CaaJson<'a> {
+    /// Borrows the optional evidence without changing its representation.
+    fn from(result: &'a CaaResult) -> Self {
+        match result {
+            CaaResult::Found { owner, records } => Self::Found { owner, records },
+            CaaResult::Absent => Self::Absent,
+            CaaResult::NoName => Self::NoName,
+            CaaResult::Error(error) => Self::Error { error },
+        }
+    }
+}
+
+/// DNSSEC authentication refers to the records, not the TLS session.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum TlsaJson<'a> {
+    Found {
+        owner: &'a str,
+        authenticated: bool,
+        records: Vec<AssociationJson<'a>>,
+    },
+    NoRecords,
+    NoName,
+    Error {
+        error: &'a str,
+    },
+}
+
+/// A null comparison is neither a match nor a mismatch.
+#[derive(Debug, Serialize)]
+struct AssociationJson<'a> {
+    record: &'a str,
+    leaf_match: Option<bool>,
+}
+
+impl<'a> From<&'a TlsaResult> for TlsaJson<'a> {
+    /// Preserve the difference between absent records, unchecked data and DNS errors.
+    fn from(result: &'a TlsaResult) -> Self {
+        match result {
+            TlsaResult::Found {
+                owner,
+                authenticated,
+                records,
+            } => Self::Found {
+                owner,
+                authenticated: *authenticated,
+                records: records
+                    .iter()
+                    .map(|r| AssociationJson {
+                        record: &r.record,
+                        leaf_match: r.leaf_match,
+                    })
+                    .collect(),
+            },
+            TlsaResult::NoRecords => Self::NoRecords,
+            TlsaResult::NoName => Self::NoName,
+            TlsaResult::Error(error) => Self::Error { error },
+        }
+    }
 }
 
 /// Name and version of the producing tool.
@@ -217,6 +380,12 @@ struct GroupJson {
 /// Certificate chain result.
 #[derive(Debug, Serialize)]
 struct CertificateJson<'a> {
+    /// Supplemental issuer discovery, only when requested for a retrieved chain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aia: Option<AiaJson<'a>>,
+    /// Path-building results when additional stores were requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust_comparison: Option<TrustComparisonJson<'a>>,
     /// Version of the handshake that fetched the chain, or `null`.
     protocol: Option<String>,
     /// Certificates, leaf first.
@@ -227,6 +396,24 @@ struct CertificateJson<'a> {
     /// Error message when the chain could not be retrieved.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
+}
+
+/// Counts and independent path outcome for AIA discovery.
+#[derive(Debug, Serialize)]
+struct AiaJson<'a> {
+    attempted: usize,
+    added: usize,
+    trusted: Option<bool>,
+    detail: &'a str,
+}
+
+/// Primary and named path-building results; null means no evaluable leaf.
+#[derive(Debug, Serialize)]
+struct TrustComparisonJson<'a> {
+    /// Path result for the primary trust store.
+    primary: Option<bool>,
+    /// Path result for each named bundle.
+    bundles: &'a BTreeMap<String, Option<bool>>,
 }
 
 /// Stapled OCSP response for the leaf certificate.
@@ -508,6 +695,11 @@ pub fn render(report: &Report<'_>) -> String {
         key_exchange: report.key_exchange.iter().map(key_exchange).collect(),
         post_quantum: post_quantum(report.post_quantum),
         certificate: certificate(report.certificate),
+        caa: report.caa.map(Into::into),
+        tlsa: report.tlsa.map(Into::into),
+        http3: report.http3.map(Into::into),
+        ech: report.ech.map(Into::into),
+        dtls: report.dtls.map(Into::into),
         http: http(report.http),
         revocation: report.revocation.map(revocation),
         vulnerabilities: report.vulnerabilities.iter().map(vulnerability).collect(),
@@ -711,6 +903,19 @@ fn key_exchange(section: &KeyExchangeSection) -> KeyExchangeJson {
 fn certificate(section: &Result<CertificateSection, String>) -> CertificateJson<'_> {
     match section {
         Ok(chain) => CertificateJson {
+            aia: chain.aia.as_ref().map(|a| AiaJson {
+                attempted: a.attempted,
+                added: a.added,
+                trusted: a.trusted,
+                detail: &a.detail,
+            }),
+            trust_comparison: chain
+                .trust_comparison
+                .as_ref()
+                .map(|c| TrustComparisonJson {
+                    primary: c.primary,
+                    bundles: &c.bundles,
+                }),
             protocol: Some(chain.version.to_string()),
             chain: chain
                 .certificates
@@ -742,6 +947,8 @@ fn certificate(section: &Result<CertificateSection, String>) -> CertificateJson<
             error: None,
         },
         Err(e) => CertificateJson {
+            aia: None,
+            trust_comparison: None,
             protocol: None,
             chain: Vec::new(),
             ocsp: None,
@@ -960,10 +1167,9 @@ mod tests {
         serde_json::from_str(&out).unwrap()
     }
 
-    /// A full report maps every section onto the documented schema.
-    #[test]
-    fn full_report() {
-        let protocols = [
+    /// Example protocol results covering the three support states.
+    fn protocol_examples() -> [ProtocolResult; 3] {
+        [
             ProtocolResult {
                 version: ProtocolVersion::TLS13,
                 support: ProtocolSupport::Supported,
@@ -976,7 +1182,13 @@ mod tests {
                 version: ProtocolVersion::SSL3,
                 support: ProtocolSupport::Error("timed out".into()),
             },
-        ];
+        ]
+    }
+
+    /// A full report maps every section onto the documented schema.
+    #[test]
+    fn full_report() {
+        let protocols = protocol_examples();
         let ciphers = [
             CipherSection {
                 version: ProtocolVersion::TLS13,
@@ -992,6 +1204,7 @@ mod tests {
             },
         ];
         let certificate = Ok(CertificateSection {
+            aia: None,
             version: ProtocolVersion::TLS13,
             certificates: vec![
                 Ok(CertificateInfo {
@@ -1008,6 +1221,7 @@ mod tests {
                 Err("bad".into()),
             ],
             ocsp: None,
+            trust_comparison: None,
         });
         let report = Report {
             target: "localhost:443",
@@ -1021,6 +1235,11 @@ mod tests {
             certificate: &certificate,
             http: &Err("reset".into()),
             revocation: None,
+            caa: None,
+            tlsa: None,
+            http3: None,
+            ech: None,
+            dtls: None,
             vulnerabilities: &[],
             intolerance: &Err("skipped".into()),
             details: &Err("skipped".into()),
@@ -1123,6 +1342,11 @@ mod tests {
             certificate: &certificate,
             http: &http,
             revocation: None,
+            caa: None,
+            tlsa: None,
+            http3: None,
+            ech: None,
+            dtls: None,
             vulnerabilities: &[],
             intolerance: &Err("skipped".into()),
             details: &Err("skipped".into()),
@@ -1186,6 +1410,11 @@ mod tests {
             certificate: &certificate,
             http: &http,
             revocation: None,
+            caa: None,
+            tlsa: None,
+            http3: None,
+            ech: None,
+            dtls: None,
             vulnerabilities: &[],
             intolerance: &Err("skipped".into()),
             details: &Err("skipped".into()),
@@ -1242,6 +1471,11 @@ mod tests {
             certificate: &certificate,
             http: &http,
             revocation: None,
+            caa: None,
+            tlsa: None,
+            http3: None,
+            ech: None,
+            dtls: None,
             vulnerabilities: &[],
             intolerance: &Err("skipped".into()),
             details: &Err("skipped".into()),
